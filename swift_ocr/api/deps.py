@@ -1,50 +1,28 @@
-"""
-FastAPI dependencies for dependency injection.
+"""Request dependencies backed by the current application's lifespan."""
 
-Provides service instances and settings to route handlers.
-"""
+from typing import Annotated
 
-from functools import lru_cache
-from typing import Annotated, Generator
-
-from fastapi import Depends
+from fastapi import Depends, Request
 
 from swift_ocr.config import Settings
-from swift_ocr.config.settings import get_settings as _get_settings
-from swift_ocr.services.ocr import OCRService
-from swift_ocr.services.pdf import PDFService
+from swift_ocr.services import OCRService, PDFService
 
 
-def get_settings() -> Settings:
-    """Get application settings."""
-    return _get_settings()
+async def get_settings(request: Request) -> Settings:
+    settings: Settings = request.app.state.settings
+    return settings
 
 
-@lru_cache
-def get_pdf_service(
-    settings: Annotated[Settings, Depends(get_settings)],
-) -> PDFService:
-    """
-    Get PDF service instance.
-    
-    Uses lru_cache to ensure single instance per settings configuration.
-    """
-    return PDFService(settings)
+async def get_pdf_service(request: Request) -> PDFService:
+    service: PDFService = request.app.state.pdf
+    return service
 
 
-@lru_cache
-def get_ocr_service(
-    settings: Annotated[Settings, Depends(get_settings)],
-) -> OCRService:
-    """
-    Get OCR service instance.
-    
-    Uses lru_cache to ensure single instance per settings configuration.
-    """
-    return OCRService(settings)
+async def get_ocr_service(request: Request) -> OCRService:
+    service: OCRService = request.app.state.ocr
+    return service
 
 
-# Type aliases for cleaner dependency injection
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 PDFServiceDep = Annotated[PDFService, Depends(get_pdf_service)]
 OCRServiceDep = Annotated[OCRService, Depends(get_ocr_service)]

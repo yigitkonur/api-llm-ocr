@@ -1,188 +1,111 @@
-LLM-powered PDF to markdown. uses vision models to actually read your documents — tables, headers, mixed layouts — and outputs clean, structured markdown. not traditional OCR.
+# api-llm-ocr
+
+Convert PDFs to Markdown with a vision deployment on Azure OpenAI. The API accepts a PDF upload or an HTTP(S) URL. It renders the pages locally, sends PNG images to the configured deployment and returns the transcription in page order. The model can describe images and format headings and tables. Review its output for transcription errors.
+
+[Watch the demo](https://github.com/user-attachments/assets/6b39f3ea-248e-4c29-ac2e-b57de64d5d65) with mixed-orientation Apollo 17 flight documents.
+
+## Install and run
+
+Use Python 3.11 or newer. From the repository root run
 
 ```bash
-curl -X POST "http://localhost:8000/ocr" -F "file=@document.pdf"
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+cp .env.example .env
 ```
 
-[![python](https://img.shields.io/badge/python-3.8+-93450a.svg?style=flat-square)](https://www.python.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.100+-93450a.svg?style=flat-square)](https://fastapi.tiangolo.com/)
-[![license](https://img.shields.io/badge/license-AGPL_v3-grey.svg?style=flat-square)](https://www.gnu.org/licenses/agpl-3.0)
+Set these values in `.env`. Environment variables take precedence.
 
----
-
-## demo
-
-https://github.com/user-attachments/assets/6b39f3ea-248e-4c29-ac2e-b57de64d5d65
-
-NASA Apollo 17 flight docs — mixed orientations, messy layouts — converted to structured markdown.
-
----
-
-## what it does
-
-- **vision model OCR** — understands context, not just character shapes
-- **parallel processing** — 50-page PDF in seconds, not minutes
-- **table preservation** — detected and formatted as proper markdown tables
-- **smart batching** — configurable pages-per-request for speed vs accuracy tradeoff
-- **retry with backoff** — handles rate limits and timeouts without crashing
-- **flexible input** — file upload or URL, your choice
-- **image descriptions** — non-text elements get `[Image: description]` annotations
-
-## cost
-
-using OpenAI as an example (~1,500 tokens/page average):
-
-| model | cost per 1,000 pages |
-|:---|:---|
-| GPT-4o | ~$15 |
-| GPT-4o mini | ~$8 |
-| batch API | ~$4 |
-
-works with any OpenAI-compatible vision API. swap the endpoint and model in config.
-
-## install
-
-```bash
-git clone https://github.com/yigitkonur/api-llm-ocr.git
-cd api-llm-ocr
-
-python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
-```
-
-### configure
-
-create a `.env` file:
-
-```env
-# required
+```dotenv
 OPENAI_API_KEY=your_api_key
 AZURE_OPENAI_ENDPOINT=https://your-resource.openai.azure.com/
-OPENAI_DEPLOYMENT_ID=your_vision_model_deployment
-
-# optional
-OPENAI_API_VERSION=gpt-4o
-BATCH_SIZE=1
-MAX_CONCURRENT_OCR_REQUESTS=5
-MAX_CONCURRENT_PDF_CONVERSION=4
+OPENAI_DEPLOYMENT_ID=your_vision_deployment
+HOST=127.0.0.1
+PORT=8000
 ```
 
-### run
+Use the **deployment name** from Azure. Choose a deployment with image input and [Responses support in your region](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/responses). Neither the service nor this example pins a model.
+
+Start the service with `python -m swift_ocr` or `api-llm-ocr`. Both commands accept `--host`, `--port`, `--workers` and `--reload`. Explicit flags override the environment. Without any host setting these commands retain the original `0.0.0.0` binding. The sample file binds to loopback. Direct Uvicorn users can still run `uvicorn main:app` or `uvicorn swift_ocr.app:app` and set the listener via Uvicorn flags.
+
+Open [the API docs](http://127.0.0.1:8000/docs) or check `GET /health`. Both `/` and `/health` report local configuration without calling Azure. Protect the API with authentication and traffic limits before exposing it to others. Requests can incur provider charges and include document contents.
+
+## Submit one document
 
 ```bash
-# pick one
-uvicorn main:app --reload
-uvicorn swift_ocr.app:app --reload
-python -m swift_ocr
-python -m swift_ocr --host 0.0.0.0 --port 8080 --workers 4
+curl http://127.0.0.1:8000/ocr -F 'file=@document.pdf'
+curl http://127.0.0.1:8000/ocr -H 'Content-Type: application/json' \
+  -d '{"url":"https://example.com/document.pdf"}'
+curl http://127.0.0.1:8000/ocr --data-urlencode 'url=https://example.com/document.pdf'
 ```
 
-API lives at `http://127.0.0.1:8000`. auto-generated docs at `/docs`.
-
-## usage
-
-### upload a file
-
-```bash
-curl -X POST "http://127.0.0.1:8000/ocr" \
-  -F "file=@/path/to/document.pdf"
-```
-
-### process from URL
-
-```bash
-curl -X POST "http://127.0.0.1:8000/ocr" \
-  -H "Content-Type: application/json" \
-  -d '{"url": "https://example.com/document.pdf"}'
-```
-
-### response
+The same URL field works in multipart forms. Supply exactly one source. Use an unencrypted PDF with a PDF header.
 
 ```json
 {
-  "text": "# document title\n\n## section 1\n\nextracted text...",
+  "text": "# Document title\n\n## Section 1\n\nExtracted text...",
   "status": "success",
   "pages_processed": 5,
   "processing_time_ms": 1234
 }
 ```
 
-### health check
+Errors include a `detail` field. A failed batch cancels sibling tasks. A provider request already received by Azure can still incur charges.
+
+| HTTP | Meaning |
+|---|---|
+| 400 | Missing or conflicting sources, invalid PDF, blocked address or failed download |
+| 413 | Request, PDF, page count or rendered dimensions exceed limits |
+| 422 | Malformed JSON or invalid URL |
+| 429 | Provider rate limit persists or its requested delay exceeds the configured cap |
+| 500 | Local processing error |
+| 502 | Provider rejected the call, was unavailable, or returned empty or incomplete output |
+| 503 | Document slots are full. Retry later |
+| 504 | Download deadline or provider timeout |
+
+## Configuration and migration
+
+- The default `OPENAI_API_VERSION=v1` uses Azure `/openai/v1/responses` with `store=false`. Both a resource root and a URL ending in `/openai/v1/` work. An explicitly dated version such as `YYYY-MM-DD` or `YYYY-MM-DD-preview` keeps the existing Azure Chat Completions route for older deployments. Check that Azure still serves your version. Remove any model name in `OPENAI_API_VERSION` from older examples.
+- Leave `OCR_TEMPERATURE` and `OCR_TOP_P` unset unless the deployment supports those parameters. The service omits them by default. Deployment names are arbitrary, so the service cannot infer model capabilities from the name.
+- The OpenAI Python SDK now uses the 3.x line. FastAPI and Uvicorn require Python 3.11+. The runtime dependencies live in `pyproject.toml`. The requirements file installs the project itself.
+- URL requests accept identity-encoded HTTP responses. Downloads do not use ambient proxies or persist cookies. Each connection, including redirects, must use a public address by default. Only enable `ALLOW_PRIVATE_URLS` in a trusted environment. Enforce outbound network policy at deployment too.
+
+| Setting | Default | What it controls |
+|---|---:|---|
+| `MAX_PDF_BYTES` | 26214400 | 25 MiB per file or download. Multipart bodies get 64 KiB extra for framing. JSON and URL-encoded forms have a 64 KiB limit |
+| `MAX_PDF_PAGES` | 100 | Page count checked before OCR |
+| `MAX_PAGE_PIXELS` | 12000000 | Per-page raster area after zoom, checked across the entire PDF before OCR |
+| `PDF_ZOOM_FACTOR` | 2 | Render scale from 1 to 4 |
+| `PDF_DOWNLOAD_TIMEOUT` | 30 | Seconds for all redirects and the body together |
+| `PDF_MAX_REDIRECTS` | 3 | Redirects allowed per download, 0 to 10 |
+| `ALLOW_PRIVATE_URLS` | false | Permit local and private PDF destinations |
+| `MAX_CONCURRENT_DOCUMENTS` | 4 | Simultaneous documents, including uploads and downloads |
+| `MAX_CONCURRENT_PDF_CONVERSION` | 4 | Shared PyMuPDF worker processes |
+| `MAX_CONCURRENT_OCR_REQUESTS` | 5 | Batches in flight across all requests, including rendering and backoff |
+| `BATCH_SIZE` | 1 | Pages per call, 1 to 10 |
+| `OCR_MAX_TOKENS` | 4000 | Output budget per batch. Reduce batch size or increase this value if output is truncated |
+| `OCR_TIMEOUT` | 120 | Seconds per provider attempt |
+| `MAX_RETRIES` | 10 | Total attempts per batch including the first. Set to 1 to disable retries |
+| `RETRY_BASE_DELAY` / `RETRY_MAX_DELAY` | 1 / 120 | Initial and maximum backoff in seconds |
+
+Concurrency limits apply **per Uvicorn worker**. More workers multiply memory use and potential provider load. Every worker owns one process pool, downloader and SDK client. Images are rendered one batch at a time per active slot. The service only retains finished text for reordering. Temporary PDF files are removed after workers finish, including on errors. Byte and pixel limits do not impose a hard CPU or memory quota on native PDF parsing.
+
+The application retries rate limits, timeouts, connection failures and server failures. SDK retries are disabled. Numeric provider retry delays are respected up to the configured cap. The service never retries a truncated response automatically.
+
+## Local verification
 
 ```bash
-curl http://127.0.0.1:8000/health
+uv sync --locked --extra dev
+.venv/bin/python -m pytest
+.venv/bin/ruff check .
+.venv/bin/ruff format --check .
+.venv/bin/mypy .
+uv build
 ```
 
-### error codes
+For the server smoke test alone run `.venv/bin/python -m pytest tests/test_cli.py -s`. It starts the module CLI and a loopback PDF and model server with synthetic credentials and generated documents. It checks all input formats, rendered image order, health during a held download, overload handling and cleanup. No Azure account is needed.
 
-| code | meaning |
-|:---|:---|
-| `200` | success |
-| `400` | bad request (no file/URL, or both provided) |
-| `422` | validation error |
-| `429` | rate limited — retry with backoff |
-| `500` | processing error |
-| `504` | timeout downloading PDF |
+## License
 
-## configuration
-
-| variable | default | description |
-|:---|:---|:---|
-| `OPENAI_API_KEY` | — | API key |
-| `AZURE_OPENAI_ENDPOINT` | — | endpoint URL |
-| `OPENAI_DEPLOYMENT_ID` | — | vision model deployment ID |
-| `OPENAI_API_VERSION` | `gpt-4o` | API version |
-| `BATCH_SIZE` | `1` | pages per OCR request (1-10). higher = faster, less accurate |
-| `MAX_CONCURRENT_OCR_REQUESTS` | `5` | parallel OCR calls |
-| `MAX_CONCURRENT_PDF_CONVERSION` | `4` | parallel page renders. match your CPU cores |
-
-### tuning
-
-- **high accuracy:** `BATCH_SIZE=1`
-- **balanced:** `BATCH_SIZE=5`, `MAX_CONCURRENT_OCR_REQUESTS=10`
-- **max throughput:** `BATCH_SIZE=10`, `MAX_CONCURRENT_OCR_REQUESTS=20` (watch rate limits)
-
-## project structure
-
-```
-swift_ocr/
-  __init__.py           — package init
-  __main__.py           — CLI entry point
-  app.py                — FastAPI app factory
-  config/
-    settings.py         — pydantic settings (type-safe config)
-  core/
-    exceptions.py       — custom exception hierarchy
-    logging.py          — structured logging
-    retry.py            — exponential backoff
-  schemas/
-    ocr.py              — pydantic request/response models
-  services/
-    ocr.py              — vision model OCR service
-    pdf.py              — PDF conversion service
-  api/
-    deps.py             — dependency injection
-    exceptions.py       — FastAPI exception handlers
-    router.py           — route aggregation
-    routes/
-      health.py         — health check endpoints
-      ocr.py            — OCR endpoints
-```
-
-## troubleshooting
-
-| problem | fix |
-|:---|:---|
-| missing env vars | check `.env` has `OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, `OPENAI_DEPLOYMENT_ID` |
-| 429 rate limits | reduce `MAX_CONCURRENT_OCR_REQUESTS` or `BATCH_SIZE` |
-| timeout errors | large PDFs take time — backoff is built in |
-| garbled output | make sure your PDF isn't password-protected or corrupted |
-| tables misformatted | try `BATCH_SIZE=1` for complex tables |
-| failed to init client | verify endpoint format: `https://your-resource.openai.azure.com/` |
-
-## license
-
-AGPL v3 — required by PyMuPDF dependency.
-
-if you want MIT, swap PyMuPDF for `pdf2image` + Poppler. the rest of the code is yours.
+[AGPL v3 or later](LICENSE.md). This project uses PyMuPDF.

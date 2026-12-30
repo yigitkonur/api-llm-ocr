@@ -19,13 +19,13 @@ def main() -> int:
     parser.add_argument(
         "--host",
         type=str,
-        default="0.0.0.0",
+        default=None,
         help="Host to bind to (default: 0.0.0.0)",
     )
     parser.add_argument(
         "--port",
         type=int,
-        default=8000,
+        default=None,
         help="Port to bind to (default: 8000)",
     )
     parser.add_argument(
@@ -44,21 +44,30 @@ def main() -> int:
         action="store_true",
         help="Show version and exit",
     )
-    
+
     args = parser.parse_args()
-    
+
     if args.version:
         from swift_ocr import __version__
+
         print(f"api-llm-ocr v{__version__}")
         return 0
-    
+
     try:
         import uvicorn
-        
+
+        from swift_ocr.config import get_settings
+
+        settings = get_settings()
+        if args.port is not None and not 1 <= args.port <= 65535:
+            parser.error("--port must be between 1 and 65535")
+        if args.workers < 1:
+            parser.error("--workers must be positive")
+
         uvicorn.run(
             "swift_ocr.app:app",
-            host=args.host,
-            port=args.port,
+            host=args.host or settings.host,
+            port=args.port or settings.port,
             reload=args.reload,
             workers=args.workers if not args.reload else 1,
             log_level="info",

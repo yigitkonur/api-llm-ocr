@@ -4,7 +4,7 @@ Health check endpoints.
 Provides endpoints for monitoring application health.
 """
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 from fastapi import APIRouter
 
@@ -24,14 +24,14 @@ router = APIRouter()
 async def health_check(settings: SettingsDep) -> HealthResponse:
     """
     Perform a health check.
-    
+
     Returns:
         HealthResponse with current status and configuration info.
     """
     return HealthResponse(
         status="healthy",
         version=__version__,
-        timestamp=datetime.utcnow(),
+        timestamp=datetime.now(UTC),
         openai_configured=bool(
             settings.openai_api_key
             and settings.azure_openai_endpoint

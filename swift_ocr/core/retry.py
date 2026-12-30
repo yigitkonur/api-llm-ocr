@@ -1,115 +1,59 @@
-"""
-Retry utilities with exponential backoff.
-
-Provides decorators and functions for retrying failed operations.
-"""
+"""One bounded attempt budget per batch, including the initial call."""
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from functools import wraps
-from typing import Any, Callable, Optional, Tuple, Type, TypeVar
+from typing import Any, TypeVar
 
-from swift_ocr.core.exceptions import ApiLlmOcrError, RateLimitError
+from swift_ocr.core.exceptions import RateLimitError
 from swift_ocr.core.logging import get_logger
 
 logger = get_logger(__name__)
-
 T = TypeVar("T")
 
 
 async def retry_with_backoff(
-    func: Callable[..., Any],
+    func: Callable[..., Awaitable[T]],
     *args: Any,
     max_retries: int = 10,
     base_delay: float = 1.0,
     max_delay: float = 120.0,
-    retryable_exceptions: Tuple[Type[Exception], ...] = (RateLimitError, asyncio.TimeoutError),
+    retryable_exceptions: tuple[type[Exception], ...] = (RateLimitError, TimeoutError),
     **kwargs: Any,
-) -> Any:
-    """
-    Retry an async function with exponential backoff.
-    
-    Args:
-        func: The async function to retry
-        *args: Positional arguments for the function
-        max_retries: Maximum number of retry attempts
-        base_delay: Initial delay in seconds
-        max_delay: Maximum delay in seconds
-        retryable_exceptions: Tuple of exceptions that should trigger a retry
-        **kwargs: Keyword arguments for the function
-        
-    Returns:
-        The result of the function if successful
-        
-    Raises:
-        The last exception if all retries fail
-    """
-    last_exception: Optional[Exception] = None
-    
+) -> T:
+    if max_retries < 1:
+        raise ValueError("At least one attempt is required")
     for attempt in range(1, max_retries + 1):
         try:
             return await func(*args, **kwargs)
-        except retryable_exceptions as e:
-            last_exception = e
-            
+        except retryable_exceptions as exc:
             if attempt == max_retries:
-                logger.error(
-                    f"Max retries ({max_retries}) exceeded for {func.__name__}",
-                    extra={"error": str(e)},
-                )
                 raise
-            
-            # Calculate delay with exponential backoff
-            delay = min(base_delay * (2 ** (attempt - 1)), max_delay)
-            
-            # If it's a rate limit error with retry_after, use that instead
-            if isinstance(e, RateLimitError) and e.context.get("retry_after"):
-                delay = e.context["retry_after"]
-            
+            delay = min(base_delay * 2 ** (attempt - 1), max_delay)
+            if isinstance(exc, RateLimitError):
+                requested = exc.context.get("retry_after")
+                if requested is not None:
+                    if requested > max_delay:
+                        raise
+                    delay = requested
             logger.warning(
-                f"Attempt {attempt}/{max_retries} failed for {func.__name__}. "
-                f"Retrying in {delay:.1f}s...",
-                extra={"error": str(e), "delay": delay},
+                "%s, attempt %d/%d. Retrying in %.1fs",
+                type(exc).__name__,
+                attempt,
+                max_retries,
+                delay,
             )
-            
             await asyncio.sleep(delay)
-        except Exception as e:
-            # Non-retryable exception, raise immediately
-            logger.error(
-                f"Non-retryable error in {func.__name__}: {e}",
-                extra={"error_type": type(e).__name__},
-            )
-            raise
-    
-    # This should never be reached, but just in case
-    if last_exception:
-        raise last_exception
-    raise RuntimeError(f"Retry loop completed without result for {func.__name__}")
+    raise AssertionError("Unreachable")
 
 
 def with_retry(
     max_retries: int = 10,
     base_delay: float = 1.0,
     max_delay: float = 120.0,
-    retryable_exceptions: Tuple[Type[Exception], ...] = (RateLimitError, asyncio.TimeoutError),
-) -> Callable[[Callable[..., T]], Callable[..., T]]:
-    """
-    Decorator for adding retry logic to async functions.
-    
-    Args:
-        max_retries: Maximum number of retry attempts
-        base_delay: Initial delay in seconds
-        max_delay: Maximum delay in seconds
-        retryable_exceptions: Tuple of exceptions that should trigger a retry
-        
-    Returns:
-        Decorated function with retry logic
-        
-    Example:
-        @with_retry(max_retries=5, base_delay=2.0)
-        async def call_api():
-            ...
-    """
-    def decorator(func: Callable[..., T]) -> Callable[..., T]:
+    retryable_exceptions: tuple[type[Exception], ...] = (RateLimitError, TimeoutError),
+) -> Callable[[Callable[..., Awaitable[T]]], Callable[..., Awaitable[T]]]:
+    def decorator(func: Callable[..., Awaitable[T]]) -> Callable[..., Awaitable[T]]:
         @wraps(func)
         async def wrapper(*args: Any, **kwargs: Any) -> T:
             return await retry_with_backoff(
@@ -121,5 +65,7 @@ def with_retry(
                 retryable_exceptions=retryable_exceptions,
                 **kwargs,
             )
+
         return wrapper
+
     return decorator
