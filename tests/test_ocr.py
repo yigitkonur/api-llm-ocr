@@ -119,6 +119,7 @@ async def test_provider_statuses_and_attempts(peer: Peer) -> None:
             ("truncated", 502, 1),
             ("timeout", 504, 2),
             ("retry", 200, 2),
+            ("retry-fallback", 429, 1),
         ]:
             peer.mode = mode
             peer.calls.clear()

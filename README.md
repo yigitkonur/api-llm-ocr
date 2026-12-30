@@ -87,11 +87,11 @@ Errors include a `detail` field. A failed batch cancels sibling tasks. A provide
 | `OCR_MAX_TOKENS` | 4000 | Output budget per batch. Reduce batch size or increase this value if output is truncated |
 | `OCR_TIMEOUT` | 120 | Seconds per provider attempt |
 | `MAX_RETRIES` | 10 | Total attempts per batch including the first. Set to 1 to disable retries |
-| `RETRY_BASE_DELAY` / `RETRY_MAX_DELAY` | 1 / 120 | Initial and maximum backoff in seconds |
+| `RETRY_BASE_DELAY` / `RETRY_MAX_DELAY` | 1 / 120 | Initial and maximum backoff in seconds. If the base exceeds the maximum, every local backoff uses the maximum |
 
 Concurrency limits apply **per Uvicorn worker**. More workers multiply memory use and potential provider load. Every worker owns one process pool, downloader and SDK client. Images are rendered one batch at a time per active slot. The service only retains finished text for reordering. Temporary PDF files are removed after workers finish, including on errors. Byte and pixel limits do not impose a hard CPU or memory quota on native PDF parsing.
 
-The application retries rate limits, timeouts, connection failures and server failures. SDK retries are disabled. Numeric provider retry delays are respected up to the configured cap. The service never retries a truncated response automatically.
+The application retries rate limits, timeouts, connection failures and server failures. SDK retries are disabled. For a 429, the service prefers a valid `retry-after-ms` value and falls back to numeric `Retry-After` seconds. A delay above `RETRY_MAX_DELAY` returns 429 immediately. The service never retries a truncated response automatically.
 
 ## Local verification
 

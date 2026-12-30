@@ -86,8 +86,11 @@ class Peer:
             await asyncio.wait_for(self.release.wait(), 5)
         elif self.mode == "timeout":
             await asyncio.sleep(0.5)
-        elif self.mode == "retry" and len(self.calls) == 1:
-            return web.json_response({}, status=429, headers={"retry-after-ms": "5"})
+        elif self.mode in ("retry", "retry-fallback") and len(self.calls) == 1:
+            milliseconds = "5" if self.mode == "retry" else "malformed"
+            return web.json_response(
+                {}, status=429, headers={"retry-after-ms": milliseconds, "Retry-After": "121"}
+            )
         elif self.mode.isdigit():
             return web.json_response(
                 {"error": {"message": "sensitive 429 marker"}}, status=int(self.mode)
