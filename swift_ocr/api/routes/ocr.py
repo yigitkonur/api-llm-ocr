@@ -1,196 +1,120 @@
-"""
-OCR API endpoints.
+"""Accept one bounded PDF upload or URL, then stream batches through OCR."""
 
-Provides endpoints for PDF to Markdown conversion.
-"""
-
-import asyncio
 import time
-from typing import Optional
+from functools import partial
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import ValidationError as SchemaError
+from starlette.datastructures import UploadFile
+from starlette.types import Message
 
-from swift_ocr.api.deps import OCRServiceDep, PDFServiceDep, SettingsDep
-from swift_ocr.core.exceptions import (
-    ApiLlmOcrError,
-    OCRProcessingError,
-    PDFConversionError,
-    PDFDownloadError,
-    ValidationError,
-)
-from swift_ocr.core.logging import get_logger
+from swift_ocr.api.deps import OCRServiceDep, PDFServiceDep
+from swift_ocr.core.exceptions import LimitExceeded, ValidationError
 from swift_ocr.schemas import OCRRequest, OCRResponse, OCRStatus
-
-logger = get_logger(__name__)
+from swift_ocr.services import PDFService
 
 router = APIRouter()
+FORM_OVERHEAD = 64 * 1024
+URL_SCHEMA = OCRRequest.model_json_schema()
+URL_SCHEMA["required"] = ["url"]
 
 
 @router.post(
     "/ocr",
     response_model=OCRResponse,
     summary="Extract Text from PDF",
-    description="Convert a PDF document to Markdown text using OCR. "
-                "Provide either a file upload or a URL to a PDF.",
+    description="Provide either a PDF upload or an HTTP(S) PDF URL.",
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {"schema": URL_SCHEMA},
+                "application/x-www-form-urlencoded": {"schema": URL_SCHEMA},
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "file": {"type": "string", "format": "binary"},
+                            "url": {"type": "string", "format": "uri"},
+                        },
+                        "oneOf": [{"required": ["file"]}, {"required": ["url"]}],
+                    }
+                },
+            },
+        }
+    },
     responses={
-        200: {"description": "Successfully extracted text"},
-        400: {"description": "Invalid input (no file/URL or invalid PDF)"},
-        422: {"description": "Validation error"},
-        429: {"description": "Rate limit exceeded"},
+        400: {"description": "Invalid PDF, input or download"},
+        413: {"description": "Document exceeds processing limits"},
+        422: {"description": "Invalid JSON or URL"},
+        429: {"description": "OCR rate limit exceeded"},
         500: {"description": "Internal processing error"},
-        504: {"description": "Timeout during processing"},
+        502: {"description": "OCR provider error or incomplete result"},
+        503: {"description": "All document slots are busy"},
+        504: {"description": "PDF download or OCR provider timeout"},
     },
 )
 async def ocr_endpoint(
-    settings: SettingsDep,
+    request: Request,
     pdf_service: PDFServiceDep,
     ocr_service: OCRServiceDep,
-    file: Optional[UploadFile] = File(None, description="PDF file to process"),
-    url: Optional[str] = Form(None, description="URL of PDF to process"),
 ) -> OCRResponse:
-    """
-    Perform OCR on a PDF document.
-    
-    Accepts either:
-    - A PDF file upload via multipart/form-data
-    - A URL pointing to a PDF file
-    
-    Returns the extracted text in Markdown format.
-    """
-    start_time = time.perf_counter()
-    
-    try:
-        # Validate input
-        pdf_bytes = await _get_pdf_bytes(pdf_service, file, url)
-        
-        # Convert PDF to images
-        logger.info("Converting PDF to images...")
-        loop = asyncio.get_event_loop()
-        pages = await loop.run_in_executor(
-            None,
-            pdf_service.convert_to_images,
-            pdf_bytes,
-        )
-        
-        if not pages:
-            raise ValidationError("PDF contains no pages")
-        
-        # Encode images to base64
-        page_images = pdf_service.encode_pages_to_base64(pages)
-        
-        # Perform OCR
-        logger.info(f"Starting OCR on {len(page_images)} pages...")
-        extracted_text = await ocr_service.process_pages(page_images)
-        
-        if not extracted_text:
-            raise OCRProcessingError("OCR completed but no text was extracted")
-        
-        # Calculate processing time
-        processing_time_ms = int((time.perf_counter() - start_time) * 1000)
-        
-        logger.info(
-            f"OCR complete: {len(extracted_text):,} chars from {len(pages)} pages "
-            f"in {processing_time_ms}ms"
-        )
-        
-        return OCRResponse(
-            text=extracted_text,
-            status=OCRStatus.SUCCESS,
-            pages_processed=len(pages),
-            processing_time_ms=processing_time_ms,
-        )
-        
-    except ApiLlmOcrError as e:
-        logger.error(f"OCR error: {e}")
-        raise HTTPException(status_code=e.status_code, detail=e.detail)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(f"Unexpected error in OCR endpoint: {e}")
-        raise HTTPException(
-            status_code=500,
-            detail="An unexpected error occurred during OCR processing",
-        )
+    start = time.perf_counter()
+    if pdf_service.documents.locked():
+        raise HTTPException(503, "All document slots are busy. Try again later.")
+    async with pdf_service.documents:
+        data = await _read_input(request, pdf_service)
+        async with pdf_service.document(data) as (path, count):
+            text = await ocr_service.process_document(count, partial(pdf_service.render, path))
+    return OCRResponse(
+        text=text,
+        status=OCRStatus.SUCCESS,
+        pages_processed=count,
+        processing_time_ms=int((time.perf_counter() - start) * 1000),
+    )
 
 
-async def _get_pdf_bytes(
-    pdf_service: PDFServiceDep,
-    file: Optional[UploadFile],
-    url: Optional[str],
-) -> bytes:
-    """
-    Get PDF bytes from either file upload or URL.
-    
-    Args:
-        pdf_service: PDF service instance
-        file: Uploaded file (optional)
-        url: URL to download from (optional)
-        
-    Returns:
-        PDF file content as bytes
-        
-    Raises:
-        ValidationError: If input is invalid
-        PDFDownloadError: If download fails
-    """
-    # Validate that exactly one input is provided
-    if not file and not url:
-        raise ValidationError(
-            "No PDF provided. Please upload a file or provide a URL.",
-            field="file/url",
-        )
-    
-    if file and url:
-        raise ValidationError(
-            "Please provide either a file or a URL, not both.",
-            field="file/url",
-        )
-    
-    if file:
-        return await _read_uploaded_file(file)
+def _bounded_request(request: Request, remaining: int) -> Request:
+    # Enforce the bound before Starlette spools uploads, including chunked requests.
+    async def receive() -> Message:
+        nonlocal remaining
+        message = await request.receive()
+        remaining -= len(message.get("body", b""))
+        if remaining < 0:
+            raise LimitExceeded("Request body exceeds the byte limit")
+        return message
+
+    return Request(request.scope, receive)
+
+
+async def _read_input(request: Request, pdf: PDFService) -> bytes:
+    limit = pdf.settings.max_pdf_bytes
+    media = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    request = _bounded_request(
+        request, FORM_OVERHEAD + (limit if media == "multipart/form-data" else 0)
+    )
+    if media == "application/json":
+        try:
+            body = await request.json()
+        except (ValueError, RecursionError):
+            raise HTTPException(422, "Invalid JSON") from None
+        if not isinstance(body, dict) or "file" in body:
+            raise ValidationError("JSON input must contain a PDF URL")
+        url = body.get("url")
     else:
-        return pdf_service.download_pdf(url)
-
-
-async def _read_uploaded_file(file: UploadFile) -> bytes:
-    """
-    Read and validate an uploaded PDF file.
-    
-    Args:
-        file: Uploaded file
-        
-    Returns:
-        PDF content as bytes
-        
-    Raises:
-        ValidationError: If file is invalid
-    """
-    # Check content type
-    content_type = file.content_type or ""
-    if content_type and "pdf" not in content_type.lower():
-        # Some clients don't send correct content-type, so we'll also check magic bytes
-        pass
-    
+        async with request.form(max_files=1, max_fields=1, max_part_size=FORM_OVERHEAD) as form:
+            url = form.get("url")
+            file = form.get("file")
+            if file is not None:
+                if url is not None or not isinstance(file, UploadFile):
+                    raise ValidationError("Provide one PDF upload or URL")
+                if file.size is not None and file.size > limit:
+                    raise LimitExceeded("PDF exceeds the byte limit")
+                return await file.read(limit + 1)
+    if not url:
+        raise ValidationError("Provide one PDF upload or URL")
     try:
-        pdf_bytes = await file.read()
-    except Exception as e:
-        raise ValidationError(
-            f"Failed to read uploaded file: {e}",
-            field="file",
-        )
-    
-    if not pdf_bytes:
-        raise ValidationError(
-            "Uploaded file is empty",
-            field="file",
-        )
-    
-    # Check PDF magic bytes
-    if not pdf_bytes.startswith(b"%PDF"):
-        raise ValidationError(
-            "Uploaded file is not a valid PDF",
-            field="file",
-        )
-    
-    logger.info(f"Read uploaded PDF: {len(pdf_bytes):,} bytes")
-    return pdf_bytes
+        parsed = OCRRequest.model_validate({"url": url})
+    except SchemaError:
+        raise HTTPException(422, "Invalid PDF URL") from None
+    return await pdf.download_pdf(str(parsed.url))

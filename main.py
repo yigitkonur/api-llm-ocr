@@ -6,7 +6,7 @@ The main code is in the swift_ocr package.
 
 Usage:
     uvicorn main:app --reload
-    
+
 Or use the new package directly:
     uvicorn swift_ocr.app:app --reload
     python -m swift_ocr

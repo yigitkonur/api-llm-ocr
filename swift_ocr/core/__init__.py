@@ -2,9 +2,9 @@
 
 from swift_ocr.core.exceptions import (
     ApiLlmOcrError,
-    PDFDownloadError,
-    PDFConversionError,
     OCRProcessingError,
+    PDFConversionError,
+    PDFDownloadError,
     RateLimitError,
     ValidationError,
 )
